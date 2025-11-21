@@ -1,0 +1,723 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>QIX Clone</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        body {
+            background: #000;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            font-family: 'Courier New', monospace;
+        }
+        #gameContainer {
+            text-align: center;
+        }
+        #gameCanvas {
+            border: 3px solid #0ff;
+            box-shadow: 0 0 20px #0ff;
+        }
+        #info {
+            color: #0ff;
+            margin-top: 15px;
+            font-size: 18px;
+            display: flex;
+            justify-content: space-around;
+        }
+        #instructions {
+            color: #888;
+            margin-top: 10px;
+            font-size: 14px;
+        }
+        .game-over, .game-clear {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: #fff;
+            font-size: 48px;
+            text-shadow: 0 0 20px #f00;
+            display: none;
+        }
+        .game-clear {
+            text-shadow: 0 0 20px #0f0;
+        }
+    </style>
+</head>
+<body>
+    <div id="gameContainer">
+        <canvas id="gameCanvas" width="600" height="480"></canvas>
+        <div id="info">
+            <span>SCORE: <span id="score">0</span></span>
+            <span>占領率: <span id="percentage">0</span>%</span>
+            <span>LIVES: <span id="lives">3</span></span>
+        </div>
+        <div id="instructions">
+            移動: 矢印キー | 線を引く: SPACEキーを押しながら移動 | 目標: 75%以上占領
+        </div>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const GRID_SIZE = 4; // グリッドサイズ
+        const FIELD_MARGIN = 20;
+
+        // フィールドの実際のサイズ（グリッドに合わせる）
+        const FIELD_WIDTH = Math.floor((canvas.width - FIELD_MARGIN * 2) / GRID_SIZE) * GRID_SIZE;
+        const FIELD_HEIGHT = Math.floor((canvas.height - FIELD_MARGIN * 2) / GRID_SIZE) * GRID_SIZE;
+        const FIELD_X = FIELD_MARGIN;
+        const FIELD_Y = FIELD_MARGIN;
+
+        // ゲーム状態
+        let gameState = {
+            score: 0,
+            lives: 3,
+            percentage: 0,
+            isGameOver: false,
+            isCleared: false
+        };
+
+        // プレイヤー
+        let player = {
+            x: FIELD_X,
+            y: FIELD_Y,
+            size: 8,
+            speed: GRID_SIZE,
+            isDrawing: false,
+            trail: [],
+            onBoundary: true
+        };
+
+        // 占領済みエリア（2D配列で管理）
+        const gridWidth = FIELD_WIDTH / GRID_SIZE;
+        const gridHeight = FIELD_HEIGHT / GRID_SIZE;
+        let occupiedGrid = [];
+        let boundaryGrid = []; // 境界線のグリッド
+
+        // QIX（敵）
+        let qix = {
+            x: FIELD_X + FIELD_WIDTH / 2,
+            y: FIELD_Y + FIELD_HEIGHT / 2,
+            vx: 2,
+            vy: 1.5,
+            size: 30,
+            points: [],
+            angle: 0
+        };
+
+        // スパークス（境界線上を動く敵）
+        let sparks = [
+            { x: FIELD_X, y: FIELD_Y, direction: 1, onTrail: false }, // 1: 右, 2: 下, 3: 左, 4: 上
+        ];
+
+        // キー入力
+        let keys = {};
+
+        // 初期化
+        function init() {
+            // グリッド初期化
+            occupiedGrid = [];
+            boundaryGrid = [];
+            for (let y = 0; y < gridHeight; y++) {
+                occupiedGrid[y] = [];
+                boundaryGrid[y] = [];
+                for (let x = 0; x < gridWidth; x++) {
+                    occupiedGrid[y][x] = false;
+                    // 外枠は境界線
+                    boundaryGrid[y][x] = (x === 0 || x === gridWidth - 1 || y === 0 || y === gridHeight - 1);
+                }
+            }
+
+            // QIXの形状初期化
+            updateQixShape();
+        }
+
+        // QIXの形状を更新（不規則な多角形）
+        function updateQixShape() {
+            qix.points = [];
+            const numPoints = 6;
+            for (let i = 0; i < numPoints; i++) {
+                const angle = (Math.PI * 2 / numPoints) * i + qix.angle;
+                const radius = qix.size * (0.5 + Math.random() * 0.5);
+                qix.points.push({
+                    x: Math.cos(angle) * radius,
+                    y: Math.sin(angle) * radius
+                });
+            }
+        }
+
+        // グリッド座標に変換
+        function toGridX(x) {
+            return Math.floor((x - FIELD_X) / GRID_SIZE);
+        }
+        function toGridY(y) {
+            return Math.floor((y - FIELD_Y) / GRID_SIZE);
+        }
+        function toWorldX(gx) {
+            return FIELD_X + gx * GRID_SIZE;
+        }
+        function toWorldY(gy) {
+            return FIELD_Y + gy * GRID_SIZE;
+        }
+
+        // プレイヤーが境界線上にいるか確認
+        function isOnBoundary(x, y) {
+            const gx = toGridX(x);
+            const gy = toGridY(y);
+            if (gx < 0 || gx >= gridWidth || gy < 0 || gy >= gridHeight) return false;
+            return boundaryGrid[gy][gx];
+        }
+
+        // プレイヤーが占領済みエリア内にいるか
+        function isInOccupied(x, y) {
+            const gx = toGridX(x);
+            const gy = toGridY(y);
+            if (gx < 0 || gx >= gridWidth || gy < 0 || gy >= gridHeight) return false;
+            return occupiedGrid[gy][gx];
+        }
+
+        // プレイヤー更新
+        function updatePlayer() {
+            if (gameState.isGameOver || gameState.isCleared) return;
+
+            let dx = 0, dy = 0;
+            if (keys['ArrowLeft']) dx = -player.speed;
+            if (keys['ArrowRight']) dx = player.speed;
+            if (keys['ArrowUp']) dy = -player.speed;
+            if (keys['ArrowDown']) dy = player.speed;
+
+            // 斜め移動を防止
+            if (dx !== 0 && dy !== 0) {
+                dy = 0;
+            }
+
+            if (dx === 0 && dy === 0) return;
+
+            const newX = player.x + dx;
+            const newY = player.y + dy;
+
+            // フィールド外に出ないようにする
+            if (newX < FIELD_X || newX > FIELD_X + FIELD_WIDTH - GRID_SIZE ||
+                newY < FIELD_Y || newY > FIELD_Y + FIELD_HEIGHT - GRID_SIZE) {
+                return;
+            }
+
+            const willBeOnBoundary = isOnBoundary(newX, newY);
+            const isDrawingKey = keys[' '];
+
+            if (player.onBoundary) {
+                // 境界線上にいる場合
+                if (isDrawingKey && !willBeOnBoundary && !isInOccupied(newX, newY)) {
+                    // 線を引き始める
+                    player.isDrawing = true;
+                    player.trail = [{ x: player.x, y: player.y }];
+                    player.x = newX;
+                    player.y = newY;
+                    player.trail.push({ x: player.x, y: player.y });
+                    player.onBoundary = false;
+                } else if (willBeOnBoundary || isInOccupied(newX, newY)) {
+                    // 境界線上または占領済みエリアを移動
+                    player.x = newX;
+                    player.y = newY;
+                }
+            } else {
+                // 線を引いている最中
+                if (player.isDrawing) {
+                    // 自分の軌跡に触れたらミス
+                    for (let i = 0; i < player.trail.length - 1; i++) {
+                        if (player.trail[i].x === newX && player.trail[i].y === newY) {
+                            loseLife();
+                            return;
+                        }
+                    }
+
+                    player.x = newX;
+                    player.y = newY;
+                    player.trail.push({ x: player.x, y: player.y });
+
+                    if (willBeOnBoundary) {
+                        // 境界線に戻った - 領域を占領
+                        completeArea();
+                        player.isDrawing = false;
+                        player.trail = [];
+                        player.onBoundary = true;
+                    }
+                }
+            }
+        }
+
+        // 領域占領処理
+        function completeArea() {
+            // 軌跡を境界線に追加
+            for (const point of player.trail) {
+                const gx = toGridX(point.x);
+                const gy = toGridY(point.y);
+                if (gx >= 0 && gx < gridWidth && gy >= 0 && gy < gridHeight) {
+                    boundaryGrid[gy][gx] = true;
+                }
+            }
+
+            // QIXがいない側を塗りつぶす
+            const qixGx = toGridX(qix.x);
+            const qixGy = toGridY(qix.y);
+
+            // フラッドフィルで両側をチェック
+            const visited1 = floodFill(0, 0, qixGx, qixGy);
+
+            // QIXがいない領域を占領
+            let filledCount = 0;
+            for (let y = 0; y < gridHeight; y++) {
+                for (let x = 0; x < gridWidth; x++) {
+                    if (!visited1[y][x] && !boundaryGrid[y][x] && !occupiedGrid[y][x]) {
+                        occupiedGrid[y][x] = true;
+                        filledCount++;
+                    }
+                }
+            }
+
+            // スコア加算
+            gameState.score += filledCount * 10;
+
+            // 占領率計算
+            calculatePercentage();
+        }
+
+        // フラッドフィル（QIXがいる側を探す）
+        function floodFill(startX, startY, qixGx, qixGy) {
+            const visited = [];
+            for (let y = 0; y < gridHeight; y++) {
+                visited[y] = [];
+                for (let x = 0; x < gridWidth; x++) {
+                    visited[y][x] = false;
+                }
+            }
+
+            const stack = [];
+
+            // QIXの位置から開始
+            if (qixGx >= 0 && qixGx < gridWidth && qixGy >= 0 && qixGy < gridHeight) {
+                if (!boundaryGrid[qixGy][qixGx] && !occupiedGrid[qixGy][qixGx]) {
+                    stack.push({ x: qixGx, y: qixGy });
+                }
+            }
+
+            while (stack.length > 0) {
+                const { x, y } = stack.pop();
+
+                if (x < 0 || x >= gridWidth || y < 0 || y >= gridHeight) continue;
+                if (visited[y][x]) continue;
+                if (boundaryGrid[y][x] || occupiedGrid[y][x]) continue;
+
+                visited[y][x] = true;
+
+                stack.push({ x: x + 1, y });
+                stack.push({ x: x - 1, y });
+                stack.push({ x, y: y + 1 });
+                stack.push({ x, y: y - 1 });
+            }
+
+            return visited;
+        }
+
+        // 占領率計算
+        function calculatePercentage() {
+            let occupiedCount = 0;
+            let totalCount = 0;
+
+            for (let y = 0; y < gridHeight; y++) {
+                for (let x = 0; x < gridWidth; x++) {
+                    // 外枠以外をカウント
+                    if (!(x === 0 || x === gridWidth - 1 || y === 0 || y === gridHeight - 1)) {
+                        totalCount++;
+                        if (occupiedGrid[y][x]) {
+                            occupiedCount++;
+                        }
+                    }
+                }
+            }
+
+            gameState.percentage = Math.floor((occupiedCount / totalCount) * 100);
+
+            // 75%以上でクリア
+            if (gameState.percentage >= 75) {
+                gameState.isCleared = true;
+            }
+        }
+
+        // ライフを失う
+        function loseLife() {
+            gameState.lives--;
+            player.isDrawing = false;
+            player.trail = [];
+
+            // 境界線上の安全な位置に戻す
+            player.x = FIELD_X;
+            player.y = FIELD_Y;
+            player.onBoundary = true;
+
+            if (gameState.lives <= 0) {
+                gameState.isGameOver = true;
+            }
+        }
+
+        // QIX更新
+        function updateQix() {
+            if (gameState.isGameOver || gameState.isCleared) return;
+
+            // 移動
+            qix.x += qix.vx;
+            qix.y += qix.vy;
+
+            // 境界線または占領済みエリアとの衝突
+            const gx = toGridX(qix.x);
+            const gy = toGridY(qix.y);
+
+            // 壁との衝突判定
+            if (qix.x - qix.size / 2 <= FIELD_X || qix.x + qix.size / 2 >= FIELD_X + FIELD_WIDTH) {
+                qix.vx *= -1;
+                qix.x += qix.vx * 2;
+            }
+            if (qix.y - qix.size / 2 <= FIELD_Y || qix.y + qix.size / 2 >= FIELD_Y + FIELD_HEIGHT) {
+                qix.vy *= -1;
+                qix.y += qix.vy * 2;
+            }
+
+            // 占領済みエリアとの衝突
+            if (isInOccupied(qix.x, qix.y) || isOnBoundary(qix.x, qix.y)) {
+                qix.vx *= -1;
+                qix.vy *= -1;
+                qix.x += qix.vx * 3;
+                qix.y += qix.vy * 3;
+            }
+
+            // ランダムな方向転換
+            if (Math.random() < 0.02) {
+                qix.vx += (Math.random() - 0.5) * 0.5;
+                qix.vy += (Math.random() - 0.5) * 0.5;
+                // 速度制限
+                const maxSpeed = 3;
+                const minSpeed = 1;
+                const speed = Math.sqrt(qix.vx * qix.vx + qix.vy * qix.vy);
+                if (speed > maxSpeed) {
+                    qix.vx = (qix.vx / speed) * maxSpeed;
+                    qix.vy = (qix.vy / speed) * maxSpeed;
+                } else if (speed < minSpeed) {
+                    qix.vx = (qix.vx / speed) * minSpeed;
+                    qix.vy = (qix.vy / speed) * minSpeed;
+                }
+            }
+
+            // 形状回転
+            qix.angle += 0.05;
+            if (Math.random() < 0.1) {
+                updateQixShape();
+            }
+
+            // プレイヤーの軌跡との衝突判定
+            if (player.isDrawing) {
+                for (const point of player.trail) {
+                    const dist = Math.sqrt(
+                        Math.pow(qix.x - point.x, 2) +
+                        Math.pow(qix.y - point.y, 2)
+                    );
+                    if (dist < qix.size / 2 + GRID_SIZE) {
+                        loseLife();
+                        return;
+                    }
+                }
+            }
+        }
+
+        // スパークス更新
+        function updateSparks() {
+            if (gameState.isGameOver || gameState.isCleared) return;
+
+            for (const spark of sparks) {
+                // 軌跡上を追跡するモード
+                if (player.isDrawing && player.trail.length > 0) {
+                    // 軌跡の始点に向かって移動
+                    const targetX = player.trail[0].x;
+                    const targetY = player.trail[0].y;
+
+                    const dx = targetX - spark.x;
+                    const dy = targetY - spark.y;
+                    const dist = Math.sqrt(dx * dx + dy * dy);
+
+                    if (dist < GRID_SIZE * 2) {
+                        // 軌跡上に乗った
+                        spark.onTrail = true;
+                    }
+                }
+
+                if (spark.onTrail && player.isDrawing) {
+                    // 軌跡上を移動してプレイヤーを追いかける
+                    // 簡易実装: 軌跡に沿って移動
+                    for (let i = 0; i < player.trail.length; i++) {
+                        if (Math.abs(spark.x - player.trail[i].x) < GRID_SIZE &&
+                            Math.abs(spark.y - player.trail[i].y) < GRID_SIZE) {
+                            if (i < player.trail.length - 1) {
+                                spark.x = player.trail[i + 1].x;
+                                spark.y = player.trail[i + 1].y;
+                            }
+                            break;
+                        }
+                    }
+
+                    // プレイヤーとの衝突判定
+                    if (Math.abs(spark.x - player.x) < GRID_SIZE &&
+                        Math.abs(spark.y - player.y) < GRID_SIZE) {
+                        loseLife();
+                        spark.onTrail = false;
+                        return;
+                    }
+                } else {
+                    // 境界線上を移動
+                    spark.onTrail = false;
+                    moveSpark(spark);
+                }
+            }
+        }
+
+        // スパークスの境界線上移動
+        function moveSpark(spark) {
+            const speed = GRID_SIZE;
+            let moved = false;
+
+            // 現在の方向に移動を試みる
+            for (let attempt = 0; attempt < 4 && !moved; attempt++) {
+                let newX = spark.x;
+                let newY = spark.y;
+
+                switch (spark.direction) {
+                    case 1: newX += speed; break; // 右
+                    case 2: newY += speed; break; // 下
+                    case 3: newX -= speed; break; // 左
+                    case 4: newY -= speed; break; // 上
+                }
+
+                if (newX >= FIELD_X && newX <= FIELD_X + FIELD_WIDTH - GRID_SIZE &&
+                    newY >= FIELD_Y && newY <= FIELD_Y + FIELD_HEIGHT - GRID_SIZE &&
+                    isOnBoundary(newX, newY)) {
+                    spark.x = newX;
+                    spark.y = newY;
+                    moved = true;
+                } else {
+                    // 方向転換（時計回り）
+                    spark.direction = (spark.direction % 4) + 1;
+                }
+            }
+
+            // プレイヤーとの衝突判定（境界線上）
+            if (Math.abs(spark.x - player.x) < GRID_SIZE &&
+                Math.abs(spark.y - player.y) < GRID_SIZE) {
+                if (player.isDrawing) {
+                    loseLife();
+                }
+            }
+        }
+
+        // 描画
+        function draw() {
+            // 背景クリア
+            ctx.fillStyle = '#000';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            // 占領済みエリア描画
+            ctx.fillStyle = '#004';
+            for (let y = 0; y < gridHeight; y++) {
+                for (let x = 0; x < gridWidth; x++) {
+                    if (occupiedGrid[y][x]) {
+                        ctx.fillRect(
+                            toWorldX(x), toWorldY(y),
+                            GRID_SIZE, GRID_SIZE
+                        );
+                    }
+                }
+            }
+
+            // 境界線描画
+            ctx.fillStyle = '#0ff';
+            for (let y = 0; y < gridHeight; y++) {
+                for (let x = 0; x < gridWidth; x++) {
+                    if (boundaryGrid[y][x]) {
+                        ctx.fillRect(
+                            toWorldX(x), toWorldY(y),
+                            GRID_SIZE, GRID_SIZE
+                        );
+                    }
+                }
+            }
+
+            // プレイヤーの軌跡描画
+            if (player.trail.length > 0) {
+                ctx.strokeStyle = '#ff0';
+                ctx.lineWidth = GRID_SIZE;
+                ctx.beginPath();
+                ctx.moveTo(player.trail[0].x + GRID_SIZE / 2, player.trail[0].y + GRID_SIZE / 2);
+                for (let i = 1; i < player.trail.length; i++) {
+                    ctx.lineTo(player.trail[i].x + GRID_SIZE / 2, player.trail[i].y + GRID_SIZE / 2);
+                }
+                ctx.stroke();
+            }
+
+            // QIX描画
+            ctx.save();
+            ctx.translate(qix.x, qix.y);
+
+            // QIXの本体（不規則な形状）
+            ctx.strokeStyle = `hsl(${Date.now() / 10 % 360}, 100%, 50%)`;
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            if (qix.points.length > 0) {
+                ctx.moveTo(qix.points[0].x, qix.points[0].y);
+                for (let i = 1; i < qix.points.length; i++) {
+                    ctx.lineTo(qix.points[i].x, qix.points[i].y);
+                }
+                ctx.closePath();
+            }
+            ctx.stroke();
+
+            // 内部の線
+            ctx.strokeStyle = `hsl(${(Date.now() / 10 + 180) % 360}, 100%, 50%)`;
+            ctx.lineWidth = 2;
+            for (let i = 0; i < qix.points.length; i++) {
+                for (let j = i + 2; j < qix.points.length; j++) {
+                    ctx.beginPath();
+                    ctx.moveTo(qix.points[i].x, qix.points[i].y);
+                    ctx.lineTo(qix.points[j].x, qix.points[j].y);
+                    ctx.stroke();
+                }
+            }
+            ctx.restore();
+
+            // スパークス描画
+            for (const spark of sparks) {
+                ctx.fillStyle = spark.onTrail ? '#f00' : '#f80';
+                ctx.beginPath();
+                ctx.arc(spark.x + GRID_SIZE / 2, spark.y + GRID_SIZE / 2, GRID_SIZE, 0, Math.PI * 2);
+                ctx.fill();
+
+                // 光る効果
+                ctx.strokeStyle = '#ff0';
+                ctx.lineWidth = 2;
+                ctx.stroke();
+            }
+
+            // プレイヤー描画
+            ctx.fillStyle = player.isDrawing ? '#ff0' : '#0f0';
+            ctx.beginPath();
+            ctx.arc(
+                player.x + GRID_SIZE / 2,
+                player.y + GRID_SIZE / 2,
+                player.size,
+                0, Math.PI * 2
+            );
+            ctx.fill();
+
+            // UI更新
+            document.getElementById('score').textContent = gameState.score;
+            document.getElementById('percentage').textContent = gameState.percentage;
+            document.getElementById('lives').textContent = gameState.lives;
+
+            // ゲームオーバー/クリア表示
+            if (gameState.isGameOver) {
+                ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.fillStyle = '#f00';
+                ctx.font = '48px "Courier New"';
+                ctx.textAlign = 'center';
+                ctx.fillText('GAME OVER', canvas.width / 2, canvas.height / 2);
+                ctx.font = '24px "Courier New"';
+                ctx.fillStyle = '#fff';
+                ctx.fillText('Press R to Restart', canvas.width / 2, canvas.height / 2 + 40);
+            }
+
+            if (gameState.isCleared) {
+                ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.fillStyle = '#0f0';
+                ctx.font = '48px "Courier New"';
+                ctx.textAlign = 'center';
+                ctx.fillText('STAGE CLEAR!', canvas.width / 2, canvas.height / 2);
+                ctx.font = '24px "Courier New"';
+                ctx.fillStyle = '#fff';
+                ctx.fillText(`Score: ${gameState.score}`, canvas.width / 2, canvas.height / 2 + 40);
+                ctx.fillText('Press R to Restart', canvas.width / 2, canvas.height / 2 + 70);
+            }
+        }
+
+        // ゲームリセット
+        function resetGame() {
+            gameState = {
+                score: 0,
+                lives: 3,
+                percentage: 0,
+                isGameOver: false,
+                isCleared: false
+            };
+            player = {
+                x: FIELD_X,
+                y: FIELD_Y,
+                size: 8,
+                speed: GRID_SIZE,
+                isDrawing: false,
+                trail: [],
+                onBoundary: true
+            };
+            qix = {
+                x: FIELD_X + FIELD_WIDTH / 2,
+                y: FIELD_Y + FIELD_HEIGHT / 2,
+                vx: 2,
+                vy: 1.5,
+                size: 30,
+                points: [],
+                angle: 0
+            };
+            sparks = [
+                { x: FIELD_X, y: FIELD_Y, direction: 1, onTrail: false }
+            ];
+            init();
+        }
+
+        // ゲームループ
+        function gameLoop() {
+            updatePlayer();
+            updateQix();
+            updateSparks();
+            draw();
+            requestAnimationFrame(gameLoop);
+        }
+
+        // キーイベント
+        document.addEventListener('keydown', (e) => {
+            keys[e.key] = true;
+            if (e.key === 'r' || e.key === 'R') {
+                if (gameState.isGameOver || gameState.isCleared) {
+                    resetGame();
+                }
+            }
+            // 矢印キーでスクロールしないように
+            if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) {
+                e.preventDefault();
+            }
+        });
+
+        document.addEventListener('keyup', (e) => {
+            keys[e.key] = false;
+        });
+
+        // ゲーム開始
+        init();
+        gameLoop();
+    </script>
+</body>
+</html>
